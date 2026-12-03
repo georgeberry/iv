@@ -7,3 +7,30 @@ build/
 .pytest_cache/
 .invalidator/
 .DS_Store
+
+# Local credentials and developer configuration
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+.envrc
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*.json
+service-account*.json
+service_account*.json
+application_default_credentials.json
+.gcloud/
+.aws/
+.config/gcloud/
+.claude/
+.codex/
+
+# Runtime logs, traces, and scratch data
+*.log
+iv-trace*.jsonl
+.iv/
+tmp/
