@@ -19,6 +19,7 @@ from . import shards as _sh
 from . import static as _static
 from .core import _canon, _resolve_sel
 from .errors import ConfigError, DeclError, IvError
+from .locking import LockBusy, writer_lock, lock_status, unlock
 
 app = typer.Typer(add_completion=False, no_args_is_help=True,
                   help="Re-run a stage only when the data it reads has changed.")
@@ -51,7 +52,7 @@ def reports(fn):
 
 def _die(e: Exception) -> None:
     typer.secho(str(e), fg="red", err=True)
-    raise typer.Exit(1)
+    raise typer.Exit(75 if isinstance(e, LockBusy) else 1)
 
 
 def _find_root(start: Path) -> Path | None:
@@ -893,24 +894,26 @@ def run(
     g, selected, safe, filters = _run_selection(iv, up_to, up_to_excluding, from_, only, part, force)
     remote = _paths.is_remote(iv.tree) or _paths.is_remote(iv.out_tree)
     checked = remote and safe
-    if checked:
-        # Validate against the complete remote namespace before making a partial
-        # local snapshot. Freshness uses shard metadata, not ancestor payloads.
-        with _sh.snapshot():
-            _check_upstream(iv, g, selected, filters, from_ or only)
-    include = tuple(sorted({dataset for node in selected
-                            for dataset in iv._assets[node].datasets}
-                           | {read.dataset for node in selected
-                              for read in iv._assets[node].reads}))
-    if not any((up_to, up_to_excluding, from_, only)):
-        include = None
-    with _dev_output(iv, dev, include=include):
-        with _paths.local_tree_snapshot(iv, report=typer.echo, include=include):
-            if checked:
-                _run_local(iv, up_to, up_to_excluding, from_, only, part, force, log,
-                           upstream_checked=True)
-            else:
-                _run_local(iv, up_to, up_to_excluding, from_, only, part, force, log)
+    with writer_lock(iv.out_tree, typer.echo) as lock:
+        if checked:
+            # Validate against the complete remote namespace before making a partial
+            # local snapshot. Freshness uses shard metadata, not ancestor payloads.
+            with _sh.snapshot():
+                _check_upstream(iv, g, selected, filters, from_ or only)
+        include = tuple(sorted({dataset for node in selected
+                                for dataset in iv._assets[node].datasets}
+                               | {read.dataset for node in selected
+                                  for read in iv._assets[node].reads}))
+        if not any((up_to, up_to_excluding, from_, only)):
+            include = None
+        with _dev_output(iv, dev, include=include):
+            with _paths.local_tree_snapshot(iv, report=typer.echo, include=include, lock=lock):
+                if checked:
+                    _run_local(iv, up_to, up_to_excluding, from_, only, part, force, log,
+                               upstream_checked=True)
+                else:
+                    _run_local(iv, up_to, up_to_excluding, from_, only, part, force, log)
+
 
 
 @contextmanager
@@ -1072,59 +1075,90 @@ def gc(
     if len(set(partition_key)) != len(partition_key):
         raise IvError("--partition-key names the same key more than once.")
     iv = _load()
+    with writer_lock(iv.out_tree, typer.echo) as lock:
+        _gc_locked(iv, dataset, partition_key, lock)
+
+
+def _gc_locked(iv, dataset, partition_key, lock):
     g = _graph_of()
     targets = [dataset] if dataset else g.produced
     total = 0
-    stack = iv.bookkeeping()
-    stack.__enter__()
-    for name in targets:
-        d = iv.resolve_out(name)
-        found = _sh.list_shards(d) if d.exists() else {}
-        if not found:
-            continue
-        want = ({tuple(sorted(partition_key))} if partition_key
-                else _declared_part_keys(iv, g, name))
-        live = {p: v for p, v in found.items()
-                if not want or tuple(sorted(_sh.decode_part(p))) in want}
-        universe = _declared_universe_parts(iv, g, name)
-        if universe is not None:
-            live = {p: v for p, v in live.items() if p in universe}
-        orphaned = sorted(set(found) - set(live))
-        if not orphaned and not any(len(v) > 1 for v in live.values()):
-            continue
-        for p in orphaned:
-            reason = (
-                "it is outside the writers' declared universe="
-                if universe is not None and p not in universe else
-                f"the stage does not key on {tuple(sorted(_sh.decode_part(p)))} any more"
-            )
-            typer.secho(f"  {name}: orphaned partition {p or '(no part)'} — {reason}",
-                        fg="yellow")
-        keep = {sorted(v, key=lambda s: s.name)[0].name for v in live.values()}
-        for gone in _sh.gc(d, keep=keep):
-            typer.echo(f"  dropped {name}{gone}")
-            total += 1
-    if dataset is None:
-        for name, d in _orphan_datasets(iv, g):
-            typer.secho(f"  {name}: no stage produces this and nothing declares it — "
-                        f"dropping the whole dataset", fg="yellow")
-            unknown = []
-            dropped = False
-            for path in sorted(d.iterdir()):
-                if _sh.parse_name(path) is None:
-                    unknown.append(path.name)
-                    continue
-                path.unlink()
-                typer.echo(f"  dropped {name}{path.name}")
+    with iv.bookkeeping():
+        for name in targets:
+            d = iv.resolve_out(name)
+            found = _sh.list_shards(d) if d.exists() else {}
+            if not found:
+                continue
+            want = ({tuple(sorted(partition_key))} if partition_key
+                    else _declared_part_keys(iv, g, name))
+            live = {p: v for p, v in found.items()
+                    if not want or tuple(sorted(_sh.decode_part(p))) in want}
+            universe = _declared_universe_parts(iv, g, name)
+            if universe is not None:
+                live = {p: v for p, v in live.items() if p in universe}
+            orphaned = sorted(set(found) - set(live))
+            if not orphaned and not any(len(v) > 1 for v in live.values()):
+                continue
+            for p in orphaned:
+                reason = (
+                    "it is outside the writers' declared universe="
+                    if universe is not None and p not in universe else
+                    f"the stage does not key on {tuple(sorted(_sh.decode_part(p)))} any more"
+                )
+                typer.secho(f"  {name}: orphaned partition {p or '(no part)'} — {reason}",
+                            fg="yellow")
+            keep = {sorted(v, key=lambda s: s.name)[0].name for v in live.values()}
+            if lock is not None:
+                lock.check()
+            for gone in _sh.gc(d, keep=keep):
+                typer.echo(f"  dropped {name}{gone}")
                 total += 1
-                dropped = True
-            if dropped:
-                _sh._cache_drop(d)
-            if unknown:
-                typer.secho(f"  {name}: left {len(unknown)} file(s) iv did not write "
-                            f"(e.g. {unknown[0]}) — delete them yourself if they are "
-                            f"dead too", fg="yellow")
-            elif isinstance(d, Path) and not any(d.iterdir()):
-                d.rmdir()
-    stack.__exit__(None, None, None)
+        if dataset is None:
+            for name, d in _orphan_datasets(iv, g):
+                typer.secho(f"  {name}: no stage produces this and nothing declares it — "
+                            f"dropping the whole dataset", fg="yellow")
+                unknown = []
+                dropped = False
+                for path in sorted(d.iterdir()):
+                    if _sh.parse_name(path) is None:
+                        unknown.append(path.name)
+                        continue
+                    if lock is not None:
+                        lock.check()
+                    path.unlink()
+                    typer.echo(f"  dropped {name}{path.name}")
+                    total += 1
+                    dropped = True
+                if dropped:
+                    _sh._cache_drop(d)
+                if unknown:
+                    typer.secho(f"  {name}: left {len(unknown)} file(s) iv did not write "
+                                f"(e.g. {unknown[0]}) — delete them yourself if they are "
+                                f"dead too", fg="yellow")
+                elif isinstance(d, Path) and not any(d.iterdir()):
+                    d.rmdir()
     typer.echo(f"{total} shard(s) dropped")
+
+
+@app.command("lock-status")
+@reports
+def show_lock():
+    """Show the remote state writer's owner and heartbeat without acquiring it."""
+    import json
+    iv = _load()
+    typer.echo(json.dumps(lock_status(iv.out_tree), indent=2))
+
+
+@app.command("unlock")
+@reports
+def unlock_writer(
+    owner: str = typer.Option(..., "--owner", help="exact owner ID from lock-status"),
+    stopped: bool = typer.Option(False, "--confirm-owner-stopped",
+                                help="confirm the owner process and its uploads have been stopped"),
+):
+    """Recover a crashed writer's lock. Never unlock a running or paused writer."""
+    if not stopped:
+        raise IvError("Stop the owning process and its uploads first, then pass --confirm-owner-stopped.")
+    iv = _load()
+    unlock(iv.out_tree, owner)
+    typer.echo("Writer lock removed.")

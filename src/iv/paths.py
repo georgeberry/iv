@@ -5,7 +5,7 @@ import shutil
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -106,7 +106,8 @@ def _download(remote, local: Path, report=None, *, exclude=(), include=None) -> 
     started = time.perf_counter()
     _say(report, f"remote snapshot · listing {remote}")
     try:
-        files = _remote_files(remote)
+        files = [(rel, source) for rel, source in _remote_files(remote)
+                 if not rel.startswith(".iv-locks/")]
     except Exception as e:
         try:
             missing = not remote.exists()
@@ -252,7 +253,15 @@ def _publish(remote, local: Path, before: set[str], result: RemoteSnapshot,
 
 
 @contextmanager
-def local_tree_snapshot(iv, report=None, *, include=None):
+def local_tree_snapshot(iv, report=None, *, include=None, lock=None):
+    from .locking import writer_lock
+    with (nullcontext(lock) if lock is not None else writer_lock(iv.out_tree, report)) as lock:
+        with _locked_tree_snapshot(iv, report, include=include, lock=lock) as result:
+            yield result
+
+
+@contextmanager
+def _locked_tree_snapshot(iv, report=None, *, include=None, lock=None):
     """Run against local copies of remote roots and publish output on success.
 
     Omitted append history is absent from the publication baseline as well as
@@ -320,12 +329,18 @@ def local_tree_snapshot(iv, report=None, *, include=None):
                 result.partial = True
                 _say(report, "remote publish · preserving completed stages after failure")
                 with iv.publication():
+                    if lock is not None:
+                        lock.check()
                     _publish(remote_out, checkpoint_dir, before_out, result, report,
                              after=checkpoint, exclude=transfer_excluded)
             raise
         else:
+            if lock is not None:
+                lock.check()
             if remote_out is not None:
                 with iv.publication():
+                    if lock is not None:
+                        lock.check()
                     _publish(remote_out, local_out, before_out, result, report, exclude=transfer_excluded)
         finally:
             iv._remote_excluded = previous_excluded

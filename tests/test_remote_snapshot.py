@@ -594,3 +594,76 @@ def test_failed_run_checkpoint_excludes_local_only_files():
             iv._remote_checkpoint()
             raise RuntimeError('later stage failed')
     assert remote.files == {'model/keep.parquet': b'prod'}
+
+
+@pytest.fixture(autouse=True)
+def _mock_remote_locks(monkeypatch):
+    # Existing in-memory remote filesystem tests use the same atomic lock
+    # protocol, backed by a fake GCS object rather than real credentials.
+    from iv import locking
+    from test_locking import Store, Blob
+    stores = {}
+    original = locking._blob
+    def blob(root):
+        if isinstance(root, Remote):
+            return Blob(stores.setdefault(id(root.files), Store()))
+        return original(root)
+    monkeypatch.setattr(locking, '_blob', blob)
+
+
+def test_competing_snapshot_is_blocked_before_download_then_reads_fresh_state():
+    from iv.locking import LockBusy
+    remote = Remote({'raw/old.parquet': b'old'})
+    with local_tree_snapshot(pipeline(remote)):
+        # The second invocation must not even take a stale snapshot.
+        before = list(remote.events)
+        with pytest.raises(LockBusy):
+            with local_tree_snapshot(pipeline(remote)):
+                pytest.fail('concurrent writer entered')
+        assert remote.events == before
+    with local_tree_snapshot(pipeline(remote)):
+        pass
+
+
+def test_waiting_writer_downloads_only_after_predecessor_publishes(monkeypatch):
+    import threading
+    from iv import locking
+    remote = Remote({'raw/old.parquet': b'old'})
+    entered = threading.Event()
+    original = locking.WriterLock.acquire
+    def acquire(self, wait_seconds=0):
+        if threading.current_thread() is not threading.main_thread():
+            entered.set()
+        return original(self, wait_seconds)
+    monkeypatch.setattr(locking.WriterLock, 'acquire', acquire)
+    monkeypatch.setenv('IV_LOCK_WAIT_SECONDS', '0.2')
+    def later():
+        with local_tree_snapshot(pipeline(remote)) as result:
+            assert 'raw/new.parquet' in remote.files
+            return result.files_downloaded
+    first = pipeline(remote)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with local_tree_snapshot(first) as result:
+            future = pool.submit(later)
+            assert entered.wait(1)
+            # While the first run owns the tree, only its download happened.
+            assert len([e for e in remote.events if e[0] == 'download']) == 1
+            (first.out_tree / 'raw/old.parquet').unlink()
+            (first.out_tree / 'raw/new.parquet').write_bytes(b'new')
+        assert future.result(timeout=2) == 1
+
+
+def test_lost_lock_prevents_partial_checkpoint_publication(monkeypatch):
+    from iv import locking
+    remote = Remote({'raw/old.parquet': b'old'})
+    iv = pipeline(remote)
+    def lost(self):
+        raise StateError('ownership lost')
+    with pytest.raises(StateError, match='ownership lost'):
+        with local_tree_snapshot(iv):
+            (iv.out_tree/'raw/new.parquet').write_bytes(b'new')
+            iv._remote_checkpoint()
+            monkeypatch.setattr(locking.WriterLock, 'check', lost)
+            raise RuntimeError('stage failed')
+    assert remote.files == {'raw/old.parquet': b'old'}
+    assert not [e for e in remote.events if e[0] == 'upload']

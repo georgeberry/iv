@@ -242,3 +242,41 @@ The same dataset scoping applies to `--only`, `--up-to`, and `--up-to-excluding`
 including development runs. This scopes whole datasets, not individual partitions;
 `--part` still filters execution. Plain `iv run` and `iv fetch` retain full-tree
 behavior (subject to configured exclusions).
+
+## Remote writer coordination
+
+GCS state trees have one writer lock per exact output-root URI. `iv run`,
+`iv determinism`, and `iv gc` acquire it before inspecting/downloading mutable
+state, and hold it until publication or cleanup finishes. Local commands using
+that same GCS root coordinate with cloud jobs. Different league roots can run
+independently. All writers must use this IV version; older writers ignore locks.
+Use non-overlapping state roots (a parent root and its child are not independent
+safe write namespaces).
+
+Contention exits with status **75**, before downloading or changing data. Set
+`IV_LOCK_WAIT_SECONDS=300` to wait up to five minutes, then fail if still busy.
+An hourly caller may explicitly treat status 75 as deferred work; other errors
+must remain failures. Read-only inspection and `iv fetch` do not acquire locks.
+This coordinates GCS state writes, not separate local-only trees or direct SDK
+writes outside IV's managed run lifecycle.
+
+`iv lock-status` shows the owner ID, host/PID, Cloud Run execution (if available),
+and Unix timestamps for acquisition and the latest heartbeat. Heartbeats renew
+every 30 seconds. Ownership/heartbeat failures prevent publishing. Lock records
+live under the bucket's `.iv-locks/` prefix, outside normal state datasets.
+
+A stale heartbeat **does not automatically unlock the tree**. IV's multi-object
+publisher cannot fence a paused process's in-flight writes, so automatic lease
+stealing would reintroduce the race. After a crash, first verify that the owner
+process (and outstanding uploads) has stopped, then recover explicitly:
+
+```bash
+iv lock-status
+iv unlock --owner OWNER_UUID --confirm-owner-stopped
+```
+
+Unlocking checks both the owner UUID and GCS object generation. Never unlock a
+running or paused process. A successful normal run releases its lock; a network
+failure can deliberately leave a lock requiring inspection. If an earlier
+uncoordinated run left duplicate shards, repair them with the now-locked `iv gc`
+and rebuild from retained sources before resuming refreshes.

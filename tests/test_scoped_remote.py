@@ -4,7 +4,7 @@ import pytest
 from typer.testing import CliRunner
 from iv import Pipeline, cli, paths
 from iv.errors import IvError
-from test_remote_snapshot import Remote, pipeline
+from test_remote_snapshot import Remote, pipeline, _mock_remote_locks
 
 @pytest.mark.parametrize('fail', [False, True])
 def test_scoped_publish_never_deletes_omitted_files(fail):
