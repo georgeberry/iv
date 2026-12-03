@@ -13,7 +13,7 @@ import socket
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 from .errors import ConfigError, StateError
 
@@ -56,8 +56,9 @@ def unlock(root, owner):
 
 
 class WriterLock:
-    def __init__(self, root, report=None, *, heartbeat_seconds=30):
+    def __init__(self, root, report=None, *, heartbeat_seconds=30, runtime_scope=nullcontext):
         self.root, self.report = root, report
+        self.runtime_scope = runtime_scope
         self.owner = str(uuid.uuid4())
         self.blob = _blob(root)
         self.generation = None
@@ -96,7 +97,7 @@ class WriterLock:
     def _heartbeat(self):
         while not self.stop.wait(self.interval):
             try:
-                with self.mutex:
+                with self.runtime_scope(), self.mutex:
                     self.record['heartbeat_at'] = time.time()
                     self.blob.upload_from_string(json.dumps(self.record), content_type='application/json',
                                                  if_generation_match=self.generation, timeout=10, retry=None)
@@ -105,10 +106,13 @@ class WriterLock:
                 self.failed = exc
                 self.stop.set()
 
-    def check(self):
+    def raise_if_failed(self):
         if self.failed:
             raise StateError(f'Writer lock heartbeat failed; refusing publication: {self.failed}')
-        with self.mutex:
+
+    def check(self):
+        self.raise_if_failed()
+        with self.runtime_scope(), self.mutex:
             try:
                 self.blob.reload(if_generation_match=self.generation, timeout=10, retry=None)
             except Exception as exc:
@@ -128,7 +132,7 @@ class WriterLock:
 
 
 @contextmanager
-def writer_lock(root, report=None):
+def writer_lock(root, report=None, *, runtime_scope=nullcontext):
     from .paths import is_remote
     if not is_remote(root):
         yield None
@@ -139,7 +143,7 @@ def writer_lock(root, report=None):
         raise ConfigError('IV_LOCK_WAIT_SECONDS must be a finite nonnegative number.') from exc
     if not math.isfinite(wait_seconds) or wait_seconds < 0:
         raise ConfigError('IV_LOCK_WAIT_SECONDS must be a finite nonnegative number.')
-    lock = WriterLock(root, report)
+    lock = WriterLock(root, report, runtime_scope=runtime_scope)
     lock.acquire(wait_seconds)
     try:
         yield lock

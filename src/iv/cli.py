@@ -894,7 +894,7 @@ def run(
     g, selected, safe, filters = _run_selection(iv, up_to, up_to_excluding, from_, only, part, force)
     remote = _paths.is_remote(iv.tree) or _paths.is_remote(iv.out_tree)
     checked = remote and safe
-    with writer_lock(iv.out_tree, typer.echo) as lock:
+    with writer_lock(iv.out_tree, typer.echo, runtime_scope=iv.bookkeeping) as lock:
         if checked:
             # Validate against the complete remote namespace before making a partial
             # local snapshot. Freshness uses shard metadata, not ancestor payloads.
@@ -1075,7 +1075,7 @@ def gc(
     if len(set(partition_key)) != len(partition_key):
         raise IvError("--partition-key names the same key more than once.")
     iv = _load()
-    with writer_lock(iv.out_tree, typer.echo) as lock:
+    with writer_lock(iv.out_tree, typer.echo, runtime_scope=iv.bookkeeping) as lock:
         _gc_locked(iv, dataset, partition_key, lock)
 
 

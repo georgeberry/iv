@@ -667,3 +667,18 @@ def test_lost_lock_prevents_partial_checkpoint_publication(monkeypatch):
             raise RuntimeError('stage failed')
     assert remote.files == {'raw/old.parquet': b'old'}
     assert not [e for e in remote.events if e[0] == 'upload']
+
+
+def test_heartbeat_failure_surfaces_at_completed_stage_checkpoint(monkeypatch):
+    from iv import locking
+    remote = Remote({'raw/old.parquet': b'old'})
+    iv = pipeline(remote)
+    def failed(self):
+        raise StateError('Writer lock heartbeat failed')
+    with pytest.raises(StateError, match='heartbeat failed'):
+        with local_tree_snapshot(iv):
+            (iv.out_tree/'raw/new.parquet').write_bytes(b'new')
+            monkeypatch.setattr(locking.WriterLock, 'raise_if_failed', failed)
+            iv._remote_checkpoint()
+            pytest.fail('continued past the failed heartbeat to later stages')
+    assert remote.files == {'raw/old.parquet': b'old'}

@@ -255,7 +255,7 @@ def _publish(remote, local: Path, before: set[str], result: RemoteSnapshot,
 @contextmanager
 def local_tree_snapshot(iv, report=None, *, include=None, lock=None):
     from .locking import writer_lock
-    with (nullcontext(lock) if lock is not None else writer_lock(iv.out_tree, report)) as lock:
+    with (nullcontext(lock) if lock is not None else writer_lock(iv.out_tree, report, runtime_scope=iv.bookkeeping)) as lock:
         with _locked_tree_snapshot(iv, report, include=include, lock=lock) as result:
             yield result
 
@@ -308,6 +308,8 @@ def _locked_tree_snapshot(iv, report=None, *, include=None, lock=None):
 
         def save_checkpoint() -> None:
             nonlocal checkpoint
+            if lock is not None:
+                lock.raise_if_failed()
             checkpoint = _manifest(local_out)
             for rel in checkpoint - before_out:
                 source, target = local_out / rel, checkpoint_dir / rel

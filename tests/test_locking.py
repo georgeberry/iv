@@ -146,7 +146,7 @@ def test_cli_gc_contention_uses_nonzero_temporary_failure(monkeypatch):
     def busy(*args, **kwargs):
         raise locking.LockBusy('state busy')
         yield
-    monkeypatch.setattr(cli, '_load', lambda: SimpleNamespace(out_tree='unused'))
+    monkeypatch.setattr(cli, '_load', lambda: SimpleNamespace(out_tree='unused', bookkeeping=lambda: None))
     monkeypatch.setattr(cli, 'writer_lock', busy)
     result = CliRunner().invoke(cli.app, ['gc', 'raw/'])
     assert result.exit_code == 75 and 'state busy' in result.output
@@ -158,3 +158,51 @@ def test_cli_unlock_requires_explicit_stopped_owner_confirmation(monkeypatch):
     monkeypatch.setattr(cli, '_load', lambda: pytest.fail('must reject before touching state'))
     result = CliRunner().invoke(cli.app, ['unlock', '--owner', 'some-owner'])
     assert result.exit_code == 1 and 'Stop the owning process' in result.output
+
+
+def test_heartbeat_credentials_are_runtime_io_while_stage_remains_guarded(tmp_path, monkeypatch):
+    from pathlib import Path
+    import polars as pl
+    from iv import Pipeline
+    from iv.errors import DeclError
+    entered, finish, renewed = threading.Event(), threading.Event(), threading.Event()
+    store = Store()
+    class CredentialBlob(Blob):
+        def upload_from_string(self, value, **kwargs):
+            if threading.current_thread().name == 'iv-writer-heartbeat':
+                if not entered.wait(2):
+                    raise RuntimeError('stage did not start')
+                try:
+                    Path('/var/run/secrets/workload-spiffe-credentials').exists()
+                    renewed.set()
+                    if not finish.wait(2):
+                        raise RuntimeError('stage did not finish guard assertions')
+                except BaseException:
+                    renewed.set()
+                    raise
+            super().upload_from_string(value, **kwargs)
+    monkeypatch.setattr(locking, '_blob', lambda root: CredentialBlob(store))
+    iv = Pipeline(tree=tmp_path/'tree', stage_dir=tmp_path/'stage')
+    lock = locking.WriterLock('gs://bucket/nba', heartbeat_seconds=0.01,
+                              runtime_scope=iv.bookkeeping)
+    @iv.data(dataset='result/', why='exercise active stage during credential refresh')
+    def result():
+        entered.set()
+        try:
+            assert renewed.wait(3)
+            assert lock.failed is None
+            with pytest.raises(DeclError, match='undeclared local read'):
+                Path('/var/run/secrets/workload-spiffe-credentials').exists()
+            with pytest.raises(DeclError, match='undeclared local read'):
+                (tmp_path/'other-undeclared-input').read_text()
+        finally:
+            finish.set()
+        return pl.DataFrame({'value': [1]})
+    lock.acquire()
+    try:
+        result()
+        lock.check()
+    finally:
+        finish.set()
+        lock.release()
+    assert store.value is None
